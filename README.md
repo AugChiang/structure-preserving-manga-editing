@@ -134,13 +134,13 @@ Convert the line art into a finished Japanese black and white monochrome manga i
 
 ### Run Quantized Model on Consumer GPU
 
-The full-precision checkpoints need far more than 12 GB of VRAM. Two optional
-flags reduce memory use: `--transformer-gguf` replaces the transformer with a
-GGUF-quantized one, and `--low-vram` loads the text encoder in 4-bit NF4,
-keeps the transformer weights in CPU memory and streams them to the GPU layer
-by layer, and offloads the other models while they are idle. The transformer
-therefore needs CPU RAM rather than VRAM. Install the extra dependencies
-first:
+The full-precision checkpoints need far more VRAMs. 
+Two optional flags reduce memory use: `--transformer-gguf` replaces the transformer with a GGUF-quantized one, 
+and `--low-vram` loads the text encoder in 4-bit NF4,
+keeps the transformer weights in CPU memory and streams them to the GPU layer by layer, 
+and offloads the other models while they are idle. 
+The transformer therefore needs CPU RAM rather than VRAM. 
+Install the extra dependencies first:
 
 ```bash
 python -m pip install gguf bitsandbytes
@@ -156,8 +156,8 @@ python demo_flux_kontext.py \
   --low-vram
 ```
 
-For Qwen Image Edit, pick the GGUF that matches the task's checkpoint. Q4_K_M
-needs about 13 GB of free CPU RAM; use Q3_K_S if RAM is short:
+For Qwen Image Edit, pick the GGUF that matches the task's checkpoint. 
+Q4_K_M needs about 13 GB of free CPU RAM; use Q3_K_S if RAM is short:
 
 ```bash
 python demo_qwen_image_edit.py \
@@ -178,20 +178,21 @@ Quantized results may differ from those reported in the paper.
 ## FLUX 3 Image Klein
 
 [FLUX 3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein)
-is a 5.6B step-distilled editing model (16 steps, no guidance). It is a
-flow-map model: each transformer call also receives the time the step jumps
-to. During the correction steps, the empty-prompt branch jumps straight to the
-terminal time, which is the one-step reconstruction Algorithm 1 uses. The edit
-branch keeps the regular next-step target.
+is a 5.6B step-distilled editing model (16 steps, no guidance). 
+It is a flow-map model: 
+each transformer call also receives the time the step jumps to. 
+During the correction steps, the empty-prompt branch jumps straight to the terminal time, 
+which is the one-step reconstruction Algorithm 1 uses. 
+The edit branch keeps the regular next-step target.
 
-The pipeline loads the official text encoder, Qwen3-VL-4B-Instruct
-(`text_encoder/`, 8.9 GB), together with the transformer and the VAE. Each
-batch encodes its task prompt and the empty prompt `""` once. The recommended
-prompt upsampler, a Qwen3.5-9B fine-tune, is not integrated; the paper's exact
-task prompts are used without upsampling.
+The pipeline loads the official text encoder, Qwen3-VL-4B-Instruct (`text_encoder/`, 8.9 GB), 
+together with the transformer and the VAE. 
+Each batch encodes its task prompt and the empty prompt `""` once. 
+The recommended prompt upsampler, a Qwen3.5-9B fine-tune, is not integrated; 
+the paper's exact task prompts are used without upsampling.
 
-FLUX 3 needs a newer Diffusers than the pinned paper environment, so it uses
-its own conda environment, `spme`, which it shares with the Qwen-Image 2.1
+FLUX 3 needs a newer Diffusers than the pinned paper environment, 
+so it uses its own conda environment, `spme`, which it shares with the Qwen-Image 2.1
 backend:
 
 ```bash
@@ -200,10 +201,9 @@ conda activate spme
 python scripts/download_flux3_weights.py
 ```
 
-The download script fetches the BFL text encoder, transformer and VAE and the
-Q8_0 GGUF. It and the commands below also work on
-Windows 11 (Anaconda Prompt). In PowerShell, put each command on one line
-instead of using `\` line continuations.
+The download script fetches the BFL text encoder, transformer and VAE and the Q8_0 GGUF. 
+It and the commands below also work on Windows 11 (Anaconda Prompt). 
+In PowerShell, put each command on one line instead of using `\` line continuations.
 
 The FLUX 3 Image Klein weights are released under the FLUX Kommunity License
 (non-commercial use, with a commercial-output exception for Qualifying Users).
@@ -219,9 +219,9 @@ Accept the access conditions on the model page first.
 | BFL `variants/fp8r` | 6.3 GB | hardware yes | BFL's own format; no Diffusers loader |
 | BFL `variants/nvfp4` | 5.3 GB | no | needs a Blackwell GPU |
 
-Other GGUF builds exist (for example `leejet/flux-3-image-klein-GGUF`), as do
-Nunchaku SVDQuant and ComfyUI INT8 builds. Only the unsloth GGUFs were tested
-with this code.
+Other GGUF builds exist (for example `leejet/flux-3-image-klein-GGUF`), 
+as do Nunchaku SVDQuant and ComfyUI INT8 builds. 
+Only the unsloth GGUFs were tested with this code.
 
 ```bash
 python demo_flux3_klein.py \
@@ -232,45 +232,44 @@ python demo_flux3_klein.py \
 ```
 
 `--low-vram` streams the text encoder and the transformer from CPU memory,
-which needs about 16 GB of free system RAM with the Q8_0 transformer. Without
-it, all models sit on the GPU, which does not fit in 12 GB. On an RTX 4070
-12 GB under Windows 11, this command edited a 900-by-1300 and a 1024-by-1024
-page in about 130 s in total, including model loading, with either the Q8_0
-or the Q4_K_M transformer. The peak allocation was 4.1 GiB and the CUDA cache
-peaked at 7.3 GiB. Like the other backends, FLUX 3 processes each
-input at about one megapixel and resizes the result back to the input size.
+which needs about 16 GB of free system RAM with the Q8_0 transformer. 
+Without it, all models sit on the GPU. 
+On an RTX 4070 12 GB under Windows 11, for example, 
+this command edited a 900-by-1300 and a 1024-by-1024 page in about 130 s in total, 
+including model loading, with either the Q8_0 or the Q4_K_M transformer. 
+The peak allocation was 4.1 GiB and the CUDA cache peaked at 7.3 GiB. 
+Like the other backends, FLUX 3 processes each input at about one megapixel and resizes the result back to the input size.
 
-For text removal, FLUX 3 uses a more explicit prompt than the paper's
-(`flux3_prompt` in `tasks.py`). With the short prompt "Remove text. Keep
-everything else unchanged.", it guesses what counts as text and removed only
-some lettering, or whole balloons, depending on the seed. The other backends
-keep the paper's prompts. Results still vary with `--seed`: on the test pages
-the explicit prompt removed all lettering in every run, but sometimes also
-erased hatching or a balloon, so try a couple of seeds.
+For text removal, FLUX 3 uses a more explicit prompt than the paper's (`flux3_prompt` in `tasks.py`). 
+With the short prompt "Remove text. Keep everything else unchanged.", 
+it guesses what counts as text and removed only some lettering, or whole balloons, depending on the seed. 
+The other backends keep the paper's prompts. 
+Results still vary with `--seed`: on the test pages
+the explicit prompt removed all lettering in every run, 
+but sometimes also erased hatching or a balloon, so try a couple of seeds.
 
 The correction defaults (3 steps, strength 0.01) are kept from FLUX.1 Kontext.
-On the 16-step FLUX 3 schedule they have no visible effect. Strength 0.1
-cancels the edit, and values in between change which elements get edited
-rather than keeping the structure.
+On the 16-step FLUX 3 schedule they have no visible effect. 
+Strength 0.1 cancels the edit, 
+and values in between change which elements get edited rather than keeping the structure.
 
 ## Qwen-Image 2.1 (chatrlabs quantized transformer)
 
 The `qwen-image-2.1` backend (`demo_qwen_image21.py`) runs Algorithm 1 on
-[Qwen-Image 2.1](https://huggingface.co/Qwen/Qwen-Image-2.1). Its transformer is
-replaced by the GGUF build of
+[Qwen-Image 2.1](https://huggingface.co/Qwen/Qwen-Image-2.1). 
+Its transformer is replaced by the GGUF build of
 [chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized),
-a community rank-128 LoRA merge into the 7B Qwen-Image 2.1 transformer. The text
-encoder (Qwen3-VL-8B, 17.5 GB), processor and VAE come from the base repository.
+a community rank-128 LoRA merge into the 7B Qwen-Image 2.1 transformer. 
+The text encoder (Qwen3-VL-8B, 17.5 GB), processor and VAE come from the base repository.
 The base BF16 transformer (14 GB) is never downloaded.
 
-Sampling follows the model card: 35 steps and true CFG 5.0. The empty-prompt
-branch is both the CFG negative and the Algorithm 1 reconstruction velocity.
-Diffusers encodes `""` as `" "`, which is the negative prompt the card
-recommends. Both prompts run in one batch. The paper's task prompts and the
-correction defaults (3 steps, strength 0.01) are unchanged.
+Sampling follows the model card: 35 steps and true CFG 5.0. 
+The empty-prompt branch is both the CFG negative and the Algorithm 1 reconstruction velocity.
+Diffusers encodes `""` as `" "`, which is the negative prompt the card recommends. 
+Both prompts run in one batch. 
+The paper's task prompts and the correction defaults (3 steps, strength 0.01) are unchanged.
 
-It uses the same `spme` conda environment as FLUX 3 (`environment.yml`, which
-includes `bitsandbytes`):
+It uses the same `spme` conda environment as FLUX 3 (`environment.yml`, which includes `bitsandbytes`):
 
 ```bash
 conda env create -f environment.yml
@@ -278,12 +277,12 @@ conda activate spme
 python scripts/download_qwen21_weights.py              # base components + Q8_0 (~27 GB)
 ```
 
-The Q8_0 GGUF is the default transformer. Pass `--transformer-gguf` to use
-another build, for example
+The Q8_0 GGUF is the default transformer. 
+Pass `--transformer-gguf` to use another build, for example
 `https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/blob/main/qwen-image-2.1-step90000-Q5_K_M.gguf`.
-On a 12 GB GPU, always pass `--low-vram`. It loads the text encoder in NF4,
-streams the transformer from CPU memory, and offloads the text encoder and the
-VAE while they are idle. Without it, the 17.5 GB text encoder alone does not
+On a low VRAM GPU, always pass `--low-vram`. 
+It loads the text encoder in NF4, streams the transformer from CPU memory, 
+and offloads the text encoder and the VAE while they are idle. Without it, the 17.5 GB text encoder alone does not
 fit.
 
 ```bash
@@ -291,35 +290,35 @@ python demo_qwen_image21.py --task text-removal --input path/to/folder --low-vra
 python demo_qwen_image21.py --task screentone-synthesis --input path/to/line_art.png --low-vram
 ```
 
-`--kv-cache` caches the keys and values of the text and condition-image tokens
-after the first step, so later steps only recompute the target tokens. It is
-faster, but the cache holds K/V for 32 blocks × 2 branches and needs several
-extra GB of VRAM. It is therefore off by default.
+`--kv-cache` caches the keys and values of the text and condition-image tokens after the first step, 
+so later steps only recompute the target tokens. 
+It is faster, but the cache holds K/V for 32 blocks × 2 branches and needs several extra GB of VRAM. 
+It is therefore off by default.
 
 Measured on an RTX 4070 12 GB under Windows 11 with
-`scripts/check_qwen21_vram.py`. The run used `--low-vram`, the Q8_0 GGUF and no
-KV cache, and edited one 1024-by-1024 page:
+`scripts/check_qwen21_vram.py`. 
+The run used `--low-vram`, the Q8_0 GGUF and no KV cache, and edited one 1024-by-1024 page:
 
 | Steps | Load | Edit | Peak allocated | Peak CUDA cache |
 | --- | --- | --- | --- | --- |
 | 4 (quick check) | 23 s | 124 s | 7.46 GiB | 8.42 GiB |
 | 35 (default) | 25 s | 332 s | 7.46 GiB | 8.42 GiB |
 
-Each step takes about 6.6 s. The fixed cost of about 100 s is mostly the NF4
-Qwen3-VL-8B text encoder reading the page, plus the VAE. The peak does not grow with the
-number of steps. The smaller Q5_K_M and Q4_K_M builds were not measured.
+Each step takes about 6.6 s. 
+The fixed cost of about 100 s is mostly the NF4 Qwen3-VL-8B text encoder reading the page, plus the VAE. 
+The peak does not grow with the number of steps. 
+The smaller Q5_K_M and Q4_K_M builds were not measured.
 
-The chatrlabs weights are released under the **Qwen Research License
-Agreement** (non-commercial research and evaluation only). The checkpoint is
-an "uncensored" fine-tune and ships without a prompt filter or output safety
-checker. Review both model cards before use. Quantized results may differ
-from the paper's.
+The chatrlabs weights are released under the **Qwen Research License Agreement** (non-commercial research and evaluation only). 
+The checkpoint is an "uncensored" fine-tune and ships without a prompt filter or output safety checker. 
+Review both model cards before use. 
+Quantized results may differ from the paper's.
 
 ## Dataset Reproduction
 
-The demos above operate on user-provided images. This section is a
-separate, optional procedure for reconstructing the two experimental datasets
-from Manga109-s. Dataset preparation is not required to run a demo.
+The demos above operate on user-provided images. 
+This section is a separate, optional procedure for reconstructing the two experimental datasets from Manga109-s. 
+Dataset preparation is not required to run a demo.
 
 ### Prepare Manga109-s
 
@@ -336,11 +335,11 @@ data/Manga109s/
       ...
 ```
 
-Manga109-s is not included here and remains subject to its own terms. In
-particular, do not commit derived manga crops to this repository.
+Manga109-s is not included here and remains subject to its own terms. 
+In particular, do not commit derived manga crops to this repository.
 
-All preprocessing commands use sorted input order. Synthetic text placement
-and font selection use seed 0 by default.
+All preprocessing commands use sorted input order. 
+Synthetic text placement and font selection use seed 0 by default.
 
 ### Text-removal dataset
 
@@ -402,8 +401,8 @@ The six experiment titles are listed in
 
 The crop settings produce 1,355 pairs. The second command downloads
 [p1atdev/MangaLineExtraction-hf](https://huggingface.co/p1atdev/MangaLineExtraction-hf)
-through Transformers and executes its remote model code. Review that code and
-its MIT License before setting `trust_remote_code=True`.
+through Transformers and executes its remote model code. 
+Review that code and its MIT License before setting `trust_remote_code=True`.
 
 ## Testing
 
