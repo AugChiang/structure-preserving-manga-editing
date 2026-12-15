@@ -253,6 +253,78 @@ On the 16-step FLUX 3 schedule they have no visible effect. Strength 0.1
 cancels the edit, and values in between change which elements get edited
 rather than keeping the structure.
 
+### Fast mode (`--fast`, RTX 40 series or newer)
+
+At 1024 by 1024 pixels, each transformer call costs about 120 TFLOP, so
+`--low-vram` is limited by compute rather than by streaming the weights.
+`--fast` reduces that cost and keeps every model on the GPU:
+
+- the transformer stays on the GPU with FP8 weights (from the GGUF, about
+  5.8 GiB) and FP8 tensor-core matmuls, about twice the bf16 matmul rate on
+  Ada;
+- attention uses the cuDNN kernel (this PyTorch build for Windows has no
+  FlashAttention), about 1.8 times faster than the default kernel;
+- the prompt embeddings are cached under `.cache/flux3_prompt_embeds/`, so the
+  8.9 GB text encoder is loaded only the first time a prompt is used;
+- the VAE runs in bf16, the two branches of a corrected step run one after the
+  other, and the peak stays near 8 GiB allocated (Windows pages VRAM to system
+  memory beyond that, which slows every step); and
+- the default is 4 steps instead of 16. `--steps` sets another count.
+
+```bash
+python demo_flux3_klein.py --task text-removal --input path/to/folder --transformer-gguf https://huggingface.co/unsloth/flux-3-image-klein-GGUF/blob/main/flux-3-image-klein-Q8_0.gguf --fast
+```
+
+Measured on an RTX 4070 12 GB under Windows 11 with the Q8_0 GGUF on one
+1024-by-1024 page. Other desktop applications used about 2 GB of VRAM, and
+the times vary by about 20% between runs:
+
+| Mode | Steps / correction steps | Per page (model loaded) | 1 page incl. loading | 4 pages incl. loading |
+| --- | --- | --- | --- | --- |
+| `--low-vram` | 16 / 3 | 51–59 s | 76 s | 260 s |
+| `--fast` | 16 / 3 | 37 s | | |
+| `--fast` | 8 / 3 | 22 s | | |
+| `--fast` (default) | 4 / 3 | 14–21 s | 33–35 s (44 s on first use of a prompt) | 97 s |
+| `--fast --correction-steps 1` | 4 / 1 | 14–16 s | | |
+| `--fast --steps 1 --correction-steps 1` | 1 / 1 | 6 s | | |
+
+At 16 steps, `--fast` matches `--low-vram` to 40 dB PSNR. FP8 changes the
+result very little; fewer steps change it more. On the test page, 4 and
+8 steps removed all of the lettering and kept the characters' eyes, which the
+16-step run erased. With 1 or 2 steps, faint traces of a sound effect
+remained. Check the step count on your own pages.
+
+FP8 needs compute capability 8.9 (Ada, RTX 40 series) or newer. On older
+GPUs, `--fast` keeps the transformer in bf16, which does not fit 12 GB.
+
+### Limiting the edit to a region (`--mask`)
+
+`--mask` takes a mask image in which white marks the area FLUX 3 may change
+and black the area it must keep. A PNG with transparency also works: its
+opaque pixels are editable. For an image `--input`, pass a mask image. For a
+folder `--input`, pass a separate mask folder that holds, for every image, a
+mask with the same file name, extension and case included
+(`pages/page01.jpg` -> `masks/page01.jpg`). If any mask is missing, the run
+stops before loading the model and lists the images without one. A mask with
+a different size is resized to its image.
+
+```bash
+python demo_flux3_klein.py --task text-removal --input page.png --mask page_mask.png --fast --transformer-gguf https://huggingface.co/unsloth/flux-3-image-klein-GGUF/blob/main/flux-3-image-klein-Q8_0.gguf
+```
+
+The mask works at two levels:
+
+- During sampling, after each step, the latent tokens outside the mask are
+  reset to the input latents noised to the next flow time, so the last step
+  leaves them equal to the input. The model still sees the whole page and
+  blends the edit into its surroundings. A token is editable when any pixel of
+  its 16-by-16 patch is, so the generated area extends up to 16 px past the
+  mask edge.
+- After decoding, the result is pasted onto the input image through the
+  full-resolution mask, so the pixels outside the mask are exactly those of
+  the input, without the VAE round trip or the resize to one megapixel.
+  `--mask-feather` (default 2 px) blurs the seam; 0 gives a hard edge.
+
 ## Qwen-Image 2.1 (chatrlabs quantized transformer)
 
 The `qwen-image-2.1` backend (`demo_qwen_image21.py`) runs Algorithm 1 on

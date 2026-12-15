@@ -7,10 +7,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 from structure_preserving_manga_editing.cli import (
     build_parser,
-    resolve_config,
     collect_jobs,
+    collect_masks,
+    composite_with_mask,
+    load_mask,
+    resolve_config,
 )
 from structure_preserving_manga_editing.tasks import TASKS
 
@@ -58,6 +63,34 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(config["model_id"], "black-forest-labs/flux-3-image-klein")
         self.assertEqual(config["num_inference_steps"], 16)
         self.assertEqual(config["output"], "outputs")
+
+    def test_flux3_fast_defaults_to_four_steps(self) -> None:
+        args = arguments("text-removal")
+        args.fast = True
+        config = resolve_config("flux3-klein", args)
+        self.assertTrue(config["fast"])
+        self.assertEqual(config["num_inference_steps"], 4)
+        args.steps = 8
+        self.assertEqual(resolve_config("flux3-klein", args)["num_inference_steps"], 8)
+
+    def test_steps_override_and_validation(self) -> None:
+        args = arguments("text-removal")
+        args.steps = 10
+        self.assertEqual(resolve_config("flux-kontext", args)["num_inference_steps"], 10)
+        args.steps = 0
+        with self.assertRaises(ValueError):
+            resolve_config("flux-kontext", args)
+
+    def test_fast_excludes_low_vram(self) -> None:
+        args = arguments("text-removal")
+        args.fast, args.low_vram = True, True
+        with self.assertRaises(ValueError):
+            resolve_config("flux3-klein", args)
+
+    def test_fast_flag_is_flux3_only(self) -> None:
+        self.assertTrue(build_parser("flux3-klein").parse_args(["--task", "text-removal", "--input", "a.png", "--fast"]).fast)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            build_parser("flux-kontext").parse_args(["--task", "text-removal", "--input", "a.png", "--fast"])
 
     def test_only_flux3_uses_its_own_prompt(self) -> None:
         task = TASKS["text-removal"]
@@ -140,6 +173,69 @@ class TaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):
                 collect_jobs(Path(directory), Path("outputs"))
+
+    def test_mask_flags_are_flux3_only(self) -> None:
+        args = build_parser("flux3-klein").parse_args(
+            ["--task", "text-removal", "--input", "a.png", "--mask", "m.png", "--mask-feather", "0"]
+        )
+        config = resolve_config("flux3-klein", args)
+        self.assertEqual(config["mask"], "m.png")
+        self.assertEqual(config["mask_feather"], 0.0)
+        self.assertIsNone(resolve_config("flux3-klein", arguments("text-removal"))["mask"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            build_parser("flux-kontext").parse_args(["--task", "text-removal", "--input", "a.png", "--mask", "m.png"])
+
+    def test_folder_masks_need_the_same_file_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            images, masks = Path(directory) / "images", Path(directory) / "masks"
+            images.mkdir()
+            masks.mkdir()
+            for name in ("a.jpg", "b.png"):
+                (images / name).touch()
+            (masks / "a.jpg").touch()
+            (masks / "b.jpg").touch()  # another extension does not count
+            jobs = collect_jobs(images, Path("outputs"))
+            self.assertEqual(collect_masks(images, jobs, None), [None, None])
+            with self.assertRaisesRegex(FileNotFoundError, "b.png"):
+                collect_masks(images, jobs, masks)
+            (masks / "b.png").touch()
+            self.assertEqual(collect_masks(images, jobs, masks), [masks / "a.jpg", masks / "b.png"])
+            # A folder input needs a mask folder, and the folders must differ.
+            with self.assertRaises(FileNotFoundError):
+                collect_masks(images, jobs, masks / "a.jpg")
+            with self.assertRaises(ValueError):
+                collect_masks(images, jobs, images)
+
+    def test_file_input_needs_a_mask_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            image, mask = Path(directory) / "a.png", Path(directory) / "mask.png"
+            image.touch()
+            mask.touch()
+            jobs = collect_jobs(image, Path("outputs"))
+            self.assertEqual(collect_masks(image, jobs, mask), [mask])
+            with self.assertRaises(FileNotFoundError):
+                collect_masks(image, jobs, Path(directory))
+
+    def test_load_mask_and_composite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mask.png"
+            opaque = Image.new("RGBA", (4, 2), (0, 0, 0, 255))
+            opaque.putpixel((0, 0), (255, 255, 255, 255))
+            opaque.save(path)
+            mask = load_mask(path, (8, 4))
+            self.assertEqual(mask.size, (8, 4))
+            self.assertEqual(mask.getbbox(), (0, 0, 2, 2))
+
+            layer = Image.new("RGBA", (4, 2), (0, 0, 0, 0))
+            layer.putpixel((3, 1), (255, 0, 0, 255))
+            layer.save(path)
+            self.assertEqual(load_mask(path, (4, 2)).getbbox(), (3, 1, 4, 2))
+
+        original = Image.new("RGB", (8, 4), (10, 10, 10))
+        edited = Image.new("RGB", (8, 4), (200, 200, 200))
+        result = composite_with_mask(original, edited, mask, feather=0)
+        self.assertEqual(result.getpixel((0, 0)), (200, 200, 200))
+        self.assertEqual(result.getpixel((7, 3)), (10, 10, 10))
 
     def test_output_cannot_overwrite_input(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

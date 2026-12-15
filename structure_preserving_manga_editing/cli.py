@@ -65,6 +65,35 @@ def build_parser(backend: str) -> argparse.ArgumentParser:
         "models while they are idle.",
     )
     parser.add_argument(
+        "--steps",
+        type=int,
+        help="Number of denoising steps. Defaults to the backend's checkpoint value "
+        "(FLUX 3 Klein: 16, or 4 with --fast).",
+    )
+    if backend == "flux3-klein":
+        parser.add_argument(
+            "--fast",
+            action="store_true",
+            help="Keep the transformer on the GPU with FP8 matmuls and cuDNN attention, "
+            "cache the prompt embeddings under .cache/ so the text encoder is loaded only "
+            "once per prompt, and default to 4 steps. Needs an Ada (RTX 40) or newer GPU "
+            "for FP8 and a GGUF transformer to fit in 12 GB.",
+        )
+        parser.add_argument(
+            "--mask",
+            type=_relative_path,
+            help="Edit mask, relative to the repository root: white marks the area the "
+            "model may change, black is kept. For a folder --input, a separate folder "
+            "holding a mask with the same file name for every image.",
+        )
+        parser.add_argument(
+            "--mask-feather",
+            type=float,
+            default=2.0,
+            help="Gaussian blur radius, in pixels, of the mask edge when the result is "
+            "pasted back onto the input. 0 gives a hard edge.",
+        )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate and print the resolved configuration without loading a model.",
@@ -98,6 +127,22 @@ def resolve_config(backend: str, args: argparse.Namespace) -> dict:
         raise ValueError("correction_steps must be non-negative")
     if not 0.0 <= args.correction_strength <= 1.0:
         raise ValueError("correction_strength must be between 0 and 1")
+    fast = getattr(args, "fast", False)
+    if fast and getattr(args, "low_vram", False):
+        raise ValueError("--fast and --low-vram are mutually exclusive")
+    num_inference_steps = getattr(args, "steps", None)
+    if num_inference_steps is not None and num_inference_steps < 1:
+        raise ValueError("steps must be positive")
+    if num_inference_steps is None:
+        num_inference_steps = 4 if fast else {"flux-kontext": 28, "flux3-klein": 16, QWEN_IMAGE21_BACKEND: 35}.get(
+            backend, 40
+        )
+    mask_path = getattr(args, "mask", None)
+    mask_feather = getattr(args, "mask_feather", 2.0)
+    if mask_path is not None and mask_path.is_absolute():
+        raise ValueError("mask paths must be relative")
+    if mask_feather < 0:
+        raise ValueError("mask_feather must be non-negative")
     prompt = task.prompt
     if backend == "flux3-klein" and task.flux3_prompt:
         prompt = task.flux3_prompt
@@ -113,15 +158,22 @@ def resolve_config(backend: str, args: argparse.Namespace) -> dict:
         "device": args.device,
         "correction_steps": args.correction_steps,
         "correction_strength": args.correction_strength,
-        "num_inference_steps": {"flux-kontext": 28, "flux3-klein": 16, QWEN_IMAGE21_BACKEND: 35}.get(
-            backend, 40
-        ),
+        "num_inference_steps": num_inference_steps,
         "transformer_gguf": getattr(
             args,
             "transformer_gguf",
             QWEN_IMAGE21_TRANSFORMER_GGUF if backend == QWEN_IMAGE21_BACKEND else None,
         ),
         "low_vram": getattr(args, "low_vram", False),
+        **(
+            {
+                "fast": fast,
+                "mask": None if mask_path is None else str(mask_path),
+                "mask_feather": mask_feather,
+            }
+            if backend == "flux3-klein"
+            else {}
+        ),
         **({"kv_cache": getattr(args, "kv_cache", False)} if backend == QWEN_IMAGE21_BACKEND else {}),
     }
 
@@ -207,13 +259,69 @@ def collect_jobs(input_path: Path, output_dir: Path) -> list[tuple[Path, Path]]:
     return jobs
 
 
+def collect_masks(
+    input_path: Path, jobs: list[tuple[Path, Path]], mask_path: Path | None
+) -> list[Path | None]:
+    """Find the mask of each job.
+
+    A file ``--input`` takes a mask file. A folder ``--input`` takes a mask
+    folder holding, for every image, a mask with the same file name
+    (``pages/page01.png`` -> ``masks/page01.png``).
+    """
+    if mask_path is None:
+        return [None] * len(jobs)
+    if not input_path.is_dir():
+        if not mask_path.is_file():
+            raise FileNotFoundError(f"an image --input needs a mask image, not found: {mask_path}")
+        return [mask_path]
+    if not mask_path.is_dir():
+        raise FileNotFoundError(f"a folder --input needs a mask folder, not found: {mask_path}")
+    if mask_path.resolve() == input_path.resolve():
+        raise ValueError("the mask folder must differ from the input folder")
+    # Compare names exactly: Windows would also match a name in another case.
+    mask_names = {path.name for path in mask_path.iterdir() if path.is_file()}
+    missing = [image.name for image, _ in jobs if image.name not in mask_names]
+    if missing:
+        raise FileNotFoundError(f"no mask with the same name in {mask_path} for: {', '.join(missing)}")
+    return [mask_path / image.name for image, _ in jobs]
+
+
+def load_mask(path: Path, size: tuple[int, int]) -> Image.Image:
+    """Load a mask as a binary ``L`` image (255 = editable) of the given size."""
+    mask = Image.open(path)
+    if mask.mode in ("RGBA", "LA") or "transparency" in mask.info:
+        alpha = mask.convert("RGBA").getchannel("A")
+        if alpha.getextrema() != (255, 255):
+            # A mask painted on a transparent layer: opaque pixels are editable.
+            mask = alpha
+    mask = mask.convert("L")
+    if mask.size != size:
+        print(f"  resizing mask {path} from {mask.size} to {size}")
+        mask = mask.resize(size, Image.Resampling.NEAREST)
+    return mask.point(lambda value: 255 if value > 127 else 0)
+
+
+def composite_with_mask(original: Image.Image, edited: Image.Image, mask: Image.Image, feather: float) -> Image.Image:
+    """Keep ``original`` outside the mask; ``feather`` blurs the seam (pixels)."""
+    if feather > 0:
+        from PIL import ImageFilter
+
+        mask = mask.filter(ImageFilter.GaussianBlur(feather))
+    return Image.composite(edited, original, mask)
+
+
 def run_cli(backend: str) -> None:
     args = build_parser(backend).parse_args()
     config = resolve_config(backend, args)
     jobs = collect_jobs(Path(config["input"]), Path(config["output"]))
+    masks = collect_masks(
+        Path(config["input"]), jobs, Path(config["mask"]) if config.get("mask") else None
+    )
 
     if args.dry_run:
         config["jobs"] = [[str(image), str(output)] for image, output in jobs]
+        if config.get("mask"):
+            config["masks"] = [None if mask is None else str(mask) for mask in masks]
         print(json.dumps(config, indent=2, sort_keys=True))
         return
 
@@ -236,8 +344,11 @@ def run_cli(backend: str) -> None:
             config["model_id"],
             torch_dtype=dtype,
             transformer_gguf=config["transformer_gguf"],
+            prompt_cache_dir=Path(".cache") / "flux3_prompt_embeds" if config["fast"] else None,
         )
-        if config["low_vram"]:
+        if config["fast"]:
+            pipeline.enable_fast(device, [config["prompt"]])
+        elif config["low_vram"]:
             pipeline.enable_low_vram(device)
         else:
             pipeline.to(device)
@@ -278,9 +389,15 @@ def run_cli(backend: str) -> None:
             dtype,
         )
 
-    for index, (input_path, output_path) in enumerate(jobs, start=1):
-        print(f"[{index}/{len(jobs)}] {input_path}")
+    for index, ((input_path, output_path), mask_path) in enumerate(zip(jobs, masks), start=1):
+        print(f"[{index}/{len(jobs)}] {input_path}" + (f" (mask {mask_path})" if mask_path else ""))
         image = Image.open(input_path).convert("RGB")
+        mask = load_mask(mask_path, image.size) if mask_path else None
+        if mask is not None and mask.getbbox() is None:
+            print(f"  mask {mask_path} is empty: copying the input unchanged")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            image.save(output_path)
+            continue
         # Reseed per image so that each result does not depend on the folder contents.
         generator = torch.Generator(device=device).manual_seed(config["seed"])
         model_input = image
@@ -292,6 +409,8 @@ def run_cli(backend: str) -> None:
             height = round(width / aspect_ratio / 16) * 16
             model_input = image.resize((width, height), Image.Resampling.LANCZOS)
         extra = {"use_kv_cache": config["kv_cache"]} if backend == QWEN_IMAGE21_BACKEND else {}
+        if mask is not None:
+            extra["mask"] = mask.resize(model_input.size, Image.Resampling.NEAREST)
         result = pipeline.edit(
             model_input,
             config["prompt"],
@@ -304,6 +423,9 @@ def run_cli(backend: str) -> None:
         # The model runs near one megapixel; restore the input resolution.
         if result.size != image.size:
             result = result.resize(image.size, Image.Resampling.LANCZOS)
+        if mask is not None:
+            # Undo the VAE round trip and resizing outside the mask.
+            result = composite_with_mask(image, result, mask, config["mask_feather"])
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         result.save(output_path)
