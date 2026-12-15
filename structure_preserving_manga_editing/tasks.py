@@ -48,3 +48,7 @@ QWEN_IMAGE21_GGUF_Q8 = _CHATRLABS_QWEN_IMAGE21.format("Q8_0")
 QWEN_IMAGE21_GGUF_Q5 = _CHATRLABS_QWEN_IMAGE21.format("Q5_K_M")
 QWEN_IMAGE21_GGUF_Q4 = _CHATRLABS_QWEN_IMAGE21.format("Q4_K_M")
 QWEN_IMAGE21_TRANSFORMER_GGUF = QWEN_IMAGE21_GGUF_Q8
+
+# Ideogram 4.6 dev, with the transformer and the Qwen3-VL text encoder in NF4.
+# Gated: accept the license on the model page and set HF_TOKEN.
+IDEOGRAM46_MODEL_ID = "ideogram-ai/Ideogram-4.6-dev-nf4"

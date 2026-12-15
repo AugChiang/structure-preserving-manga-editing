@@ -12,12 +12,14 @@ from PIL import Image
 from .tasks import (
     FLUX3_KLEIN_MODEL_ID,
     FLUX_MODEL_ID,
+    IDEOGRAM46_MODEL_ID,
     QWEN_IMAGE21_MODEL_ID,
     QWEN_IMAGE21_TRANSFORMER_GGUF,
     TASKS,
 )
 
 QWEN_IMAGE21_BACKEND = "qwen-image-2.1"
+IDEOGRAM46_BACKEND = "ideogram-4.6"
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".webp"}
 
@@ -62,13 +64,14 @@ def build_parser(backend: str) -> argparse.ArgumentParser:
         action="store_true",
         help="Stream the transformer from CPU memory. FLUX 3 also streams its text "
         "encoder; the other backends load it in 4-bit NF4 and offload the other "
-        "models while they are idle.",
+        "models while they are idle. Ideogram 4.6 (already NF4) offloads each model "
+        "while it is idle.",
     )
     parser.add_argument(
         "--steps",
         type=int,
         help="Number of denoising steps. Defaults to the backend's checkpoint value "
-        "(FLUX 3 Klein: 16, or 4 with --fast).",
+        "(FLUX 3 Klein: 16, or 4 with --fast; Ideogram 4.6: 12).",
     )
     if backend == "flux3-klein":
         parser.add_argument(
@@ -119,6 +122,7 @@ def resolve_config(backend: str, args: argparse.Namespace) -> dict:
             "flux-kontext": FLUX_MODEL_ID,
             "flux3-klein": FLUX3_KLEIN_MODEL_ID,
             QWEN_IMAGE21_BACKEND: QWEN_IMAGE21_MODEL_ID,
+            IDEOGRAM46_BACKEND: IDEOGRAM46_MODEL_ID,
         }.get(backend, task.qwen_model_id)
 
     if input_path.is_absolute() or output_path.is_absolute():
@@ -134,9 +138,14 @@ def resolve_config(backend: str, args: argparse.Namespace) -> dict:
     if num_inference_steps is not None and num_inference_steps < 1:
         raise ValueError("steps must be positive")
     if num_inference_steps is None:
-        num_inference_steps = 4 if fast else {"flux-kontext": 28, "flux3-klein": 16, QWEN_IMAGE21_BACKEND: 35}.get(
-            backend, 40
-        )
+        num_inference_steps = 4 if fast else {
+            "flux-kontext": 28,
+            "flux3-klein": 16,
+            QWEN_IMAGE21_BACKEND: 35,
+            IDEOGRAM46_BACKEND: 12,
+        }.get(backend, 40)
+    if backend == IDEOGRAM46_BACKEND and getattr(args, "transformer_gguf", None):
+        raise ValueError("the ideogram-4.6 backend does not take a GGUF transformer")
     mask_path = getattr(args, "mask", None)
     mask_feather = getattr(args, "mask_feather", 2.0)
     if mask_path is not None and mask_path.is_absolute():
@@ -364,6 +373,10 @@ def run_cli(backend: str) -> None:
             config,
             dtype,
         )
+    elif backend == IDEOGRAM46_BACKEND:
+        from .ideogram46 import load_ideogram46_pipeline
+
+        pipeline = load_ideogram46_pipeline(config, dtype)
     elif backend == QWEN_IMAGE21_BACKEND:
         from diffusers import QwenImage21Transformer2DModel
 

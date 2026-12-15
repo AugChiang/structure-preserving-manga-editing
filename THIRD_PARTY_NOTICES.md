@@ -10,8 +10,9 @@ No model weights, Manga109-s images, or font binaries are distributed here.
 The model-specific sampler integrations in
 `structure_preserving_manga_editing/flux_kontext.py`,
 `structure_preserving_manga_editing/flux3_klein.py`,
-`structure_preserving_manga_editing/qwen_image_edit.py`, and
-`structure_preserving_manga_editing/qwen_image21.py` are modified from the
+`structure_preserving_manga_editing/qwen_image_edit.py`,
+`structure_preserving_manga_editing/qwen_image21.py`, and
+`structure_preserving_manga_editing/ideogram46.py` are modified from the
 corresponding Hugging Face Diffusers pipelines.
 
 - Source: <https://github.com/huggingface/diffusers>
@@ -20,6 +21,8 @@ corresponding Hugging Face Diffusers pipelines.
 - FLUX pipeline copyright: Copyright 2025 Black Forest Labs and The
   HuggingFace Team. All rights reserved.
 - Qwen Image pipeline copyright: Copyright 2025 Qwen-Image Team and The
+  HuggingFace Team. All rights reserved.
+- Ideogram 4.6 pipeline copyright: Copyright 2026 Ideogram AI and The
   HuggingFace Team. All rights reserved.
 
 The required copyright and license notices are retained in the modified files.
@@ -54,6 +57,11 @@ The following checkpoints are downloaded separately at runtime:
     <https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized>
   - Terms: Qwen Research License Agreement (non-commercial research and
     evaluation only)
+- `ideogram-ai/Ideogram-4.6-dev-nf4` (gated; NF4 transformer, text encoder,
+  tokenizer, VAE and scheduler of the `ideogram-4.6` backend; the transformer
+  is converted locally to the Diffusers layout and is not redistributed)
+  - Model card: <https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-nf4>
+  - Terms: Ideogram 4.6 Non-Commercial License
 
 Users are responsible for reviewing and complying with the current terms
 published with each checkpoint.
