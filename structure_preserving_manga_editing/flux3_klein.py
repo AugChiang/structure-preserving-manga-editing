@@ -159,6 +159,70 @@ class Qwen3VLPromptEncoder:
         return self._cache[prompt]
 
 
+class DiskCachedPromptEncoder:
+    """Loads the Qwen3-VL text encoder only for prompts not encoded before.
+
+    Embeddings are stored under ``cache_dir`` (one file per model and prompt),
+    so a later run with the same task prompts never reads the 8.9 GB encoder.
+    On a miss, the encoder streams its weights from CPU memory and is released
+    again by :meth:`release`.
+    """
+
+    def __init__(self, model_id: str, cache_dir, torch_dtype: torch.dtype = torch.bfloat16) -> None:
+        from pathlib import Path
+
+        self.model_id = model_id
+        self.cache_dir = Path(cache_dir)
+        self.torch_dtype = torch_dtype
+        self.device = torch.device("cpu")
+        self._encoder: Qwen3VLPromptEncoder | None = None
+        self._cache: dict[str, PromptEmbeddings] = {}
+
+    def _path(self, prompt: str):
+        import hashlib
+
+        key = hashlib.sha256(f"{self.model_id}\n{prompt}".encode("utf-8")).hexdigest()[:32]
+        return self.cache_dir / f"{key}.pt"
+
+    def to(self, device: str | torch.device) -> "DiskCachedPromptEncoder":
+        self.device = torch.device(device)
+        return self
+
+    def enable_low_vram(self, device: str | torch.device) -> "DiskCachedPromptEncoder":
+        return self.to(device)
+
+    def encode(self, prompt: str) -> PromptEmbeddings:
+        if prompt in self._cache:
+            return self._cache[prompt]
+        path = self._path(prompt)
+        if path.is_file():
+            stored = torch.load(path, map_location="cpu", weights_only=True)
+            if stored["model_id"] != self.model_id or stored["prompt"] != prompt:
+                raise ValueError(f"prompt cache entry {path} does not match its key")
+            embeddings = PromptEmbeddings(stored["embeds"])
+        else:
+            if self._encoder is None:
+                self._encoder = Qwen3VLPromptEncoder.from_pretrained(self.model_id, torch_dtype=self.torch_dtype)
+                if self.device.type == "cuda":
+                    self._encoder.enable_low_vram(self.device)
+                else:
+                    self._encoder.to(self.device)
+            embeddings = self._encoder.encode(prompt)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"model_id": self.model_id, "prompt": prompt, "embeds": embeddings.embeds}, path)
+        self._cache[prompt] = embeddings
+        return embeddings
+
+    def release(self) -> None:
+        """Free the text encoder; cached embeddings stay available."""
+        self._encoder = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def prepare_text_ids(sequence_length: int) -> torch.Tensor:
     """4D RoPE ids ``(t, h, w, l)`` of the text tokens; text advances along ``l``."""
     ids = torch.zeros(sequence_length, 4, dtype=torch.float32)
@@ -210,6 +274,22 @@ def unpack_tokens(tokens: torch.Tensor, latent_height: int, latent_width: int) -
     return tokens.view(batch, latent_height, latent_width, channels).permute(0, 3, 1, 2)
 
 
+def prepare_latent_mask(mask, latent_height: int, latent_width: int) -> torch.Tensor:
+    """Turn an edit mask into a ``(1, H*W, 1)`` boolean token mask.
+
+    ``mask`` is a PIL image (or array) covering the model input: white
+    (> 127) marks the area the model may edit. A token is editable when any
+    pixel of its 16-by-16 patch is, so the editable latent area always
+    covers the pixel mask.
+    """
+    pixels = np.asarray(mask.convert("L") if hasattr(mask, "convert") else mask)
+    if pixels.ndim != 2:
+        raise ValueError("the mask must be a single-channel image")
+    binary = torch.from_numpy(pixels > 127).to(torch.float32)[None, None]
+    tokens = torch.nn.functional.adaptive_max_pool2d(binary, (latent_height, latent_width))
+    return pack_tokens(tokens) > 0
+
+
 def flow_map_targets(timesteps: torch.Tensor, step_index: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(t, t_next)`` in ``[0, 1]`` for a step of the scheduler's timesteps."""
     current = timesteps[step_index] / 1000
@@ -248,6 +328,9 @@ class StructurePreservingFlux3KleinPipeline:
         self.vae_scale_factor = 2 ** (len(vae.config.block_out_channels) - 1)
         self.image_processor = image_processor or Flux3ImageProcessor(vae_scale_factor=self.vae_scale_factor * 2)
         self.device = torch.device("cpu")
+        # Run the empty-prompt and edit branches of a corrected step as one
+        # batch. Two batch-1 calls cost the same FLOPs with less activation memory.
+        self.batch_branches = True
 
     @classmethod
     def from_pretrained(
@@ -255,11 +338,19 @@ class StructurePreservingFlux3KleinPipeline:
         model_id: str,
         torch_dtype: torch.dtype = torch.bfloat16,
         transformer_gguf: str | None = None,
+        prompt_cache_dir=None,
     ) -> "StructurePreservingFlux3KleinPipeline":
-        """Load the Qwen3-VL text encoder, the transformer and the VAE."""
+        """Load the Qwen3-VL text encoder, the transformer and the VAE.
+
+        With ``prompt_cache_dir``, the text encoder is loaded only for prompts
+        whose embeddings are not cached in that folder yet.
+        """
         from diffusers import AutoencoderKLFlux2, Flux3Transformer2DModel
 
-        prompt_encoder = Qwen3VLPromptEncoder.from_pretrained(model_id, torch_dtype=torch_dtype)
+        if prompt_cache_dir is None:
+            prompt_encoder = Qwen3VLPromptEncoder.from_pretrained(model_id, torch_dtype=torch_dtype)
+        else:
+            prompt_encoder = DiskCachedPromptEncoder(model_id, prompt_cache_dir, torch_dtype=torch_dtype)
 
         if transformer_gguf:
             from diffusers import GGUFQuantizationConfig
@@ -303,6 +394,49 @@ class StructurePreservingFlux3KleinPipeline:
         self.vae.to(self.device)
         return self
 
+    def enable_fast(self, device: str | torch.device, prompts: list[str]) -> "StructurePreservingFlux3KleinPipeline":
+        """Keep the whole transformer on the GPU, with FP8 matmuls and cuDNN attention.
+
+        The VAE also runs in the compute dtype, and the two branches of a
+        corrected step run one after the other. Encodes ``prompts`` first (an
+        empty prompt is added for the correction)
+        and then frees the text encoder, so the encoder and the transformer
+        never share the GPU. Every later call to :meth:`edit` must use one of
+        these prompts. On a GPU without FP8 tensor cores (before Ada), the
+        transformer runs in the compute dtype instead, which may not fit 12 GB.
+        """
+        from .fast import convert_linears_to_fp8
+
+        self.device = torch.device(device)
+        self.prompt_encoder.enable_low_vram(self.device)
+        for prompt in dict.fromkeys([*prompts, ""]):
+            self.prompt_encoder.encode(prompt)
+        release = getattr(self.prompt_encoder, "release", None)
+        if release is None:
+            # A fully loaded Qwen3VLPromptEncoder: keep its in-memory cache, drop its weights.
+            self.prompt_encoder.text_encoder = None
+        else:
+            release()
+        self._release_cached_memory()
+
+        # The joint and per-mode blocks hold almost all of the weights and FLOPs.
+        convert_linears_to_fp8(
+            self.transformer,
+            ("txt_mode_blocks", "mode_blocks", "single_transformer_blocks"),
+            self.device,
+            self.dtype,
+        )
+        if self.device.type == "cuda":
+            self.transformer.set_attention_backend("_native_cudnn")
+        # Batch-1 branches and a VAE in the compute dtype keep the peak near
+        # 8 GiB. Past about 10 GiB, Windows pages VRAM to system memory and
+        # every step slows down severalfold.
+        self.batch_branches = False
+        self.vae.to(self.device, self.dtype)
+        # The latent statistics are only read by this pipeline: keep them exact.
+        self.vae.bn.to(torch.float32)
+        return self
+
     def _release_cached_memory(self) -> None:
         # Streamed weights leave many differently sized blocks in the CUDA
         # cache. Release them between the text, denoising and decoding phases,
@@ -321,7 +455,7 @@ class StructurePreservingFlux3KleinPipeline:
         """Encode a PIL image to normalized, patchified latents ``(1, 128, H/16, W/16)``."""
         image, postprocess_kwargs = self.image_processor.preprocess(input_image, resize_mode="fill")
         image = image.to(device=self.device, dtype=self.vae.dtype)
-        latents = self.vae.encode(image).latent_dist.mode()
+        latents = self.vae.encode(image).latent_dist.mode().to(torch.float32)
         latents = patchify_latents(latents)
         mean, std = self._vae_bn_stats(latents.dtype)
         return (latents - mean) / std, postprocess_kwargs["reference_crop"]
@@ -356,7 +490,16 @@ class StructurePreservingFlux3KleinPipeline:
         num_inference_steps: int = FLUX3_KLEIN_NUM_INFERENCE_STEPS,
         correction_steps: int = 3,
         correction_strength: float = 0.01,
+        mask=None,
     ):
+        """Edit ``input_image`` according to ``prompt``.
+
+        ``mask`` (optional, same size as ``input_image``, white = editable)
+        limits the edit: after every step, tokens outside the mask are reset to
+        the input latents noised to the next flow time, and the last step
+        leaves them equal to the input latents. The model still sees the whole
+        page, so the edited area blends in with its surroundings.
+        """
         if correction_steps < 0:
             raise ValueError("correction_steps must be non-negative")
         if not 0.0 <= correction_strength <= 1.0:
@@ -384,13 +527,18 @@ class StructurePreservingFlux3KleinPipeline:
         ).to(self.device)
         latents = pack_tokens(noise).to(dtype)
         source_latents = cond_tokens.detach()
+        editable = None
+        if mask is not None:
+            editable = prepare_latent_mask(mask, latent_height, latent_width).to(self.device)
+            noise_tokens = pack_tokens(noise)
+            source_tokens = pack_tokens(source)
 
         # Pairing with the empty prompt in one batch needs equal text lengths.
         # Otherwise both branches run sequentially, which also lowers peak VRAM.
         if correction_steps > 0:
             empty_embeds = empty_prompt_embeds.embeds.to(self.device, dtype)
             empty_text_ids = prepare_text_ids(empty_embeds.shape[1]).to(self.device)
-            can_batch = empty_embeds.shape[1] == edit_embeds.shape[1]
+            can_batch = self.batch_branches and empty_embeds.shape[1] == edit_embeds.shape[1]
             if can_batch:
                 dual_embeds = torch.cat([empty_embeds, edit_embeds], dim=0)
 
@@ -439,6 +587,12 @@ class StructurePreservingFlux3KleinPipeline:
                     image_ids, edit_text_ids, cond_tokens, cond_ids,
                 )
             latents = self.scheduler.step(edit_velocity, timestep, latents, return_dict=False)[0]
+            if editable is not None:
+                # Flow matching interpolates x_t = (1 - t) x_0 + t noise; the
+                # scheduler's sigmas end with the terminal time 0.
+                next_sigma = self.scheduler.sigmas[step_index + 1].to(self.device, torch.float32)
+                known = (1 - next_sigma) * source_tokens + next_sigma * noise_tokens
+                latents = torch.where(editable, latents, known.to(latents.dtype))
 
         self._release_cached_memory()
         latents = unpack_tokens(latents, latent_height, latent_width)

@@ -253,6 +253,78 @@ On the 16-step FLUX 3 schedule they have no visible effect.
 Strength 0.1 cancels the edit, 
 and values in between change which elements get edited rather than keeping the structure.
 
+### Fast mode (`--fast`, RTX 40 series or newer)
+
+At 1024 by 1024 pixels, each transformer call costs about 120 TFLOP, so
+`--low-vram` is limited by compute rather than by streaming the weights.
+`--fast` reduces that cost and keeps every model on the GPU:
+
+- the transformer stays on the GPU with FP8 weights (from the GGUF, about
+  5.8 GiB) and FP8 tensor-core matmuls, about twice the bf16 matmul rate on
+  Ada;
+- attention uses the cuDNN kernel (this PyTorch build for Windows has no
+  FlashAttention), about 1.8 times faster than the default kernel;
+- the prompt embeddings are cached under `.cache/flux3_prompt_embeds/`, so the
+  8.9 GB text encoder is loaded only the first time a prompt is used;
+- the VAE runs in bf16, the two branches of a corrected step run one after the
+  other, and the peak stays near 8 GiB allocated (Windows pages VRAM to system
+  memory beyond that, which slows every step); and
+- the default is 4 steps instead of 16. `--steps` sets another count.
+
+```bash
+python demo_flux3_klein.py --task text-removal --input path/to/folder --transformer-gguf https://huggingface.co/unsloth/flux-3-image-klein-GGUF/blob/main/flux-3-image-klein-Q8_0.gguf --fast
+```
+
+Measured on an RTX 4070 12 GB under Windows 11 with the Q8_0 GGUF on one
+1024-by-1024 page. Other desktop applications used about 2 GB of VRAM, and
+the times vary by about 20% between runs:
+
+| Mode | Steps / correction steps | Per page (model loaded) | 1 page incl. loading | 4 pages incl. loading |
+| --- | --- | --- | --- | --- |
+| `--low-vram` | 16 / 3 | 51–59 s | 76 s | 260 s |
+| `--fast` | 16 / 3 | 37 s | | |
+| `--fast` | 8 / 3 | 22 s | | |
+| `--fast` (default) | 4 / 3 | 14–21 s | 33–35 s (44 s on first use of a prompt) | 97 s |
+| `--fast --correction-steps 1` | 4 / 1 | 14–16 s | | |
+| `--fast --steps 1 --correction-steps 1` | 1 / 1 | 6 s | | |
+
+At 16 steps, `--fast` matches `--low-vram` to 40 dB PSNR. FP8 changes the
+result very little; fewer steps change it more. On the test page, 4 and
+8 steps removed all of the lettering and kept the characters' eyes, which the
+16-step run erased. With 1 or 2 steps, faint traces of a sound effect
+remained. Check the step count on your own pages.
+
+FP8 needs compute capability 8.9 (Ada, RTX 40 series) or newer. On older
+GPUs, `--fast` keeps the transformer in bf16, which does not fit 12 GB.
+
+### Limiting the edit to a region (`--mask`)
+
+`--mask` takes a mask image in which white marks the area FLUX 3 may change
+and black the area it must keep. A PNG with transparency also works: its
+opaque pixels are editable. For an image `--input`, pass a mask image. For a
+folder `--input`, pass a separate mask folder that holds, for every image, a
+mask with the same file name, extension and case included
+(`pages/page01.jpg` -> `masks/page01.jpg`). If any mask is missing, the run
+stops before loading the model and lists the images without one. A mask with
+a different size is resized to its image.
+
+```bash
+python demo_flux3_klein.py --task text-removal --input page.png --mask page_mask.png --fast --transformer-gguf https://huggingface.co/unsloth/flux-3-image-klein-GGUF/blob/main/flux-3-image-klein-Q8_0.gguf
+```
+
+The mask works at two levels:
+
+- During sampling, after each step, the latent tokens outside the mask are
+  reset to the input latents noised to the next flow time, so the last step
+  leaves them equal to the input. The model still sees the whole page and
+  blends the edit into its surroundings. A token is editable when any pixel of
+  its 16-by-16 patch is, so the generated area extends up to 16 px past the
+  mask edge.
+- After decoding, the result is pasted onto the input image through the
+  full-resolution mask, so the pixels outside the mask are exactly those of
+  the input, without the VAE round trip or the resize to one megapixel.
+  `--mask-feather` (default 2 px) blurs the seam; 0 gives a hard edge.
+
 ## Qwen-Image 2.1 (chatrlabs quantized transformer)
 
 The `qwen-image-2.1` backend (`demo_qwen_image21.py`) runs Algorithm 1 on
@@ -313,6 +385,64 @@ The chatrlabs weights are released under the **Qwen Research License Agreement**
 The checkpoint is an "uncensored" fine-tune and ships without a prompt filter or output safety checker. 
 Review both model cards before use. 
 Quantized results may differ from the paper's.
+
+## Ideogram 4.6 dev (nf4)
+
+The `ideogram-4.6` backend (`demo_ideogram4p6.py`) runs Algorithm 1 on
+[Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-nf4), using
+the nf4 checkpoint (`ideogram-ai/Ideogram-4.6-dev-nf4`, about 11 GB downloaded):
+a 9B transformer and the Qwen3-VL text encoder, both in bitsandbytes NF4.
+
+The checkpoint is **gated**. Accept its license on the model page, then set
+`HF_TOKEN` (or run `hf auth login`).
+
+The model samples in 12 steps without classifier-free guidance, so the edit costs
+one transformer pass per step. During the first `--correction-steps` steps an
+empty-prompt pass is batched alongside it for the Algorithm 1 reconstruction
+velocity. Both passes see the page as a reference image. The page is processed
+at about one megapixel (both sides multiples of 32) and resized back. The
+paper's task prompts and correction defaults (3 steps, strength 0.01) are
+unchanged. With 12 steps, though, those 3 corrected steps are a quarter of the
+trajectory.
+
+`Ideogram46Pipeline` is only in Diffusers `main`, so this backend has its own
+environment, with Diffusers pinned to a commit:
+
+```bash
+conda env create -f environment-ideogram46.yml
+conda activate spme-ideogram46
+python demo_ideogram4p6.py --task text-removal --input path/to/page.png --low-vram
+python demo_ideogram4p6.py --task screentone-synthesis --input path/to/folder --low-vram
+```
+
+The nf4 repository stores the transformer in Ideogram's original layout, with
+fused `attention.qkv` and `attention.o` projections and no
+`quantization_config`, which Diffusers cannot load. On the first run, the
+backend converts it to the Diffusers layout under `.cache/ideogram46/` (5.3 GB).
+It splits the fused NF4 weights without dequantizing them. On a 12 GB GPU, pass
+`--low-vram`, which keeps each model in CPU memory while it is idle. Without it,
+the text encoder and the transformer (4.7 GB and 4.8 GB in NF4) stay on the GPU
+together.
+
+The transformer normalizes and projects the text features at every position of
+the sequence (1.1 GB per prompt at one megapixel) and at every step. The backend
+projects the text tokens once instead and gives the transformer the result. The
+velocities are the same.
+
+Measured on an RTX 4070 12 GB under Windows 11 with
+`scripts/check_ideogram46_vram.py --low-vram`, editing one 1024-by-1024 page
+(text removal, 3 corrected steps):
+
+| Steps | Load | Edit | Peak allocated | Peak CUDA cache |
+| --- | --- | --- | --- | --- |
+| 4 (quick check) | 11 s | 26 s | 8.87 GiB | 9.17 GiB |
+| 12 (default) | 11 s | 50 s | 8.87 GiB | 9.17 GiB |
+
+The peak is while the text encoder reads the page, so it does not grow with the
+number of steps. The first run also spends about a minute on the conversion.
+
+The Ideogram 4.6 weights are released under the **Ideogram 4.6 Non-Commercial
+License**. Review the model card before use.
 
 ## Dataset Reproduction
 
@@ -424,7 +554,9 @@ python demo_qwen_image_edit.py --task screentone-synthesis --input path/to/input
 The FLUX 3 and Qwen-Image 2.1 tests (`tests/test_flux3_klein.py`,
 `tests/test_qwen_image21.py`) need the `spme` environment (`environment.yml`).
 They run tiny, randomly initialized transformers and VAEs on the CPU, so no
-weights are downloaded.
+weights are downloaded. The Ideogram 4.6 tests (`tests/test_ideogram46.py`) do
+the same in the `spme-ideogram46` environment and are skipped elsewhere. One of
+them checks the NF4 weight split on a GPU when there is one.
 
 ## Citation
 

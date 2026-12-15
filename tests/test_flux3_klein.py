@@ -154,6 +154,43 @@ class TinyPipelineTests(unittest.TestCase):
         difference = np.abs(np.asarray(corrected, dtype=int) - np.asarray(plain, dtype=int))
         self.assertLessEqual(difference.max(), 1)
 
+    def run_masked(self, mask):
+        encoder = DictPromptEncoder({"edit": embeddings(80, 1), "": embeddings(80, 2)})
+        pipeline = tiny_pipeline(encoder)
+        captured = {}
+        original = pipeline.decode_latents
+
+        def spy(latents, reference_crop=None):
+            captured["latents"] = latents
+            return original(latents, reference_crop)
+
+        with mock.patch.object(pipeline, "decode_latents", side_effect=spy):
+            image = pipeline.edit(
+                self.image, "edit", torch.Generator().manual_seed(0),
+                num_inference_steps=3, correction_steps=1, correction_strength=0.5, mask=mask,
+            )
+        source, _ = pipeline.encode_image(self.image)
+        return image, captured["latents"], source
+
+    def test_full_mask_matches_unmasked_edit(self) -> None:
+        masked, _, _ = self.run_masked(Image.new("L", (64, 64), 255))
+        plain, _, _ = self.run_masked(None)
+        np.testing.assert_array_equal(np.asarray(masked), np.asarray(plain))
+
+    def test_mask_keeps_source_latents_outside(self) -> None:
+        mask = Image.new("L", (64, 64), 0)
+        mask.paste(255, (0, 0, 20, 64))  # left 20 px -> first two token columns
+        _, latents, source = self.run_masked(mask)
+        torch.testing.assert_close(latents[..., 2:], source[..., 2:])
+        self.assertGreater((latents[..., :2] - source[..., :2]).abs().max().item(), 1e-3)
+
+    def test_latent_mask_covers_partial_tokens(self) -> None:
+        mask = Image.new("L", (64, 48), 0)
+        mask.putpixel((17, 0), 255)
+        tokens = flux3_klein.prepare_latent_mask(mask, 3, 4)
+        self.assertEqual(tokens.shape, (1, 12, 1))
+        self.assertEqual(tokens.flatten().nonzero().flatten().tolist(), [1])
+
     def test_correction_changes_the_result(self) -> None:
         corrected, _, _ = self.run_edit(empty_length=80, correction_steps=2, correction_strength=0.5)
         plain, _, _ = self.run_edit(empty_length=80, correction_steps=0)

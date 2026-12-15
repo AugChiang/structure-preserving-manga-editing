@@ -1,0 +1,32 @@
+# Environment for the Ideogram 4.6 dev backend (demo_ideogram4p6.py).
+# `Ideogram46Pipeline` is not in a Diffusers release yet, so this environment
+# pins Diffusers main at the commit the backend was written against; otherwise
+# it matches environment.yml. Kept separate so that the `spme` environment stays
+# on the released diffusers 0.42.1.
+#
+#   conda env create -f environment-ideogram46.yml     (Miniconda, Windows or Linux)
+#   conda activate spme-ideogram46
+#
+# Targets CUDA 12.8 wheels (RTX 4070 / Ada, sm_89), NVIDIA driver R570 or newer.
+name: spme-ideogram46
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - git
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.9.1
+      - torchvision==0.24.1
+      - diffusers @ git+https://github.com/huggingface/diffusers@a83cd629b88fae29b533e7eb52909a3a669ae506
+      - transformers==5.22.1
+      - accelerate==1.15.0
+      - safetensors==0.8.0
+      - huggingface-hub==2.4.0
+      - bitsandbytes==0.50.2
+      - numpy==2.4.6
+      - Pillow==13.0.0
+      - protobuf==7.36.2
+      - sentencepiece==0.2.2
+      - tqdm==4.70.1
